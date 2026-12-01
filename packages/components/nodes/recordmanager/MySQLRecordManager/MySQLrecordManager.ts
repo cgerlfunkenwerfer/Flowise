@@ -1,5 +1,6 @@
 import { ICommonObject, INode, INodeData, INodeParams } from '../../../src/Interface'
 import { getBaseClasses, getCredentialData, getCredentialParam } from '../../../src/utils'
+import { sanitizeDataSourceOptions } from '../../../src/sanitizeDataSourceOptions'
 import { ListKeyOptions, RecordManagerInterface, UpdateOptions } from '@langchain/community/indexes/base'
 import { DataSource } from 'typeorm'
 
@@ -47,6 +48,8 @@ class MySQLRecordManager_RecordManager implements INode {
                 label: 'Additional Connection Configuration',
                 name: 'additionalConfig',
                 type: 'json',
+                description:
+                    'Optional TypeORM connection options (e.g. ssl, connectTimeout). entities, subscribers, migrations, and extra are not allowed.',
                 additionalParams: true,
                 optional: true
             },
@@ -133,6 +136,7 @@ class MySQLRecordManager_RecordManager implements INode {
             } catch (exception) {
                 throw new Error('Invalid JSON in the Additional Configuration: ' + exception)
             }
+            additionalConfiguration = sanitizeDataSourceOptions(additionalConfiguration)
         }
 
         const mysqlOptions = {
@@ -223,7 +227,7 @@ class MySQLRecordManager implements RecordManagerInterface {
                 `SELECT COUNT(1) ColumnExists FROM INFORMATION_SCHEMA.COLUMNS 
                     WHERE table_schema=DATABASE() AND table_name='${tableName}' AND column_name='doc_id';`
             )
-            if (checkColumn[0].ColumnExists === 0) {
+            if (Number(checkColumn[0].ColumnExists) === 0) {
                 await queryRunner.manager.query(`ALTER TABLE \`${tableName}\` ADD COLUMN \`doc_id\` longtext;`)
             }
 
@@ -234,9 +238,26 @@ class MySQLRecordManager implements RecordManagerInterface {
                     `SELECT COUNT(1) IndexIsThere FROM INFORMATION_SCHEMA.STATISTICS 
                         WHERE table_schema=DATABASE() AND table_name='${tableName}' AND index_name='${column}_index';`
                 )
-                if (Check[0].IndexIsThere === 0)
-                    await queryRunner.manager.query(`CREATE INDEX \`${column}_index\`
+
+                if (Number(Check[0].IndexIsThere) === 0) {
+                    // Check column data type to determine if prefix length is needed
+                    const columnTypeCheck = await queryRunner.manager.query(
+                        `SELECT DATA_TYPE FROM INFORMATION_SCHEMA.COLUMNS 
+                            WHERE table_schema=DATABASE() AND table_name='${tableName}' AND column_name='${column}';`
+                    )
+
+                    // For TEXT/BLOB columns, use prefix length of 255
+                    if (columnTypeCheck.length > 0) {
+                        const dataType = columnTypeCheck[0].DATA_TYPE.toLowerCase()
+                        if (dataType.includes('text') || dataType.includes('blob')) {
+                            await queryRunner.manager.query(`CREATE INDEX \`${column}_index\`
+        ON \`${tableName}\` (\`${column}\`(255));`)
+                        } else {
+                            await queryRunner.manager.query(`CREATE INDEX \`${column}_index\`
         ON \`${tableName}\` (\`${column}\`);`)
+                        }
+                    }
+                }
             }
 
             await queryRunner.release()
